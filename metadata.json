@@ -1,0 +1,6 @@
+{
+  "name": "TasmotaGlow",
+  "description": "Local Wi-Fi controller for Tasmota 16.0.0 RGB+CCT smart bulbs with zero cloud dependency.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
