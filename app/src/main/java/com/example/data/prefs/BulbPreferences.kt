@@ -28,6 +28,12 @@ class BulbPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_SUN_TIMERS_ENABLED, enabled).apply()
     }
 
+    fun didAppEnableGlobalTimers(): Boolean = prefs.getBoolean(KEY_APP_ENABLED_GLOBAL_TIMERS, false)
+
+    fun setAppEnabledGlobalTimers(appEnabled: Boolean) {
+        prefs.edit().putBoolean(KEY_APP_ENABLED_GLOBAL_TIMERS, appEnabled).apply()
+    }
+
     fun getLatitude(): String =
         prefs.getString(KEY_LATITUDE, DEFAULT_LATITUDE)?.takeIf { it.isNotBlank() } ?: DEFAULT_LATITUDE
 
@@ -58,6 +64,7 @@ class BulbPreferences(context: Context) {
         private const val KEY_BULB_IP = "bulb_ip"
         private const val KEY_CIRCADIAN_ENABLED = "circadian_enabled"
         private const val KEY_SUN_TIMERS_ENABLED = "sun_timers_enabled"
+        private const val KEY_APP_ENABLED_GLOBAL_TIMERS = "app_enabled_global_timers"
         private const val KEY_LATITUDE = "sun_latitude"
         private const val KEY_LONGITUDE = "sun_longitude"
         private const val KEY_LOCATION_NAME = "sun_location_name"

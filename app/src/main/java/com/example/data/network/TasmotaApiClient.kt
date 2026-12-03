@@ -1,5 +1,6 @@
 package com.example.data.network
 
+import android.net.Network
 import com.example.data.model.BulbStatePatch
 import com.example.data.model.HardwareTimer
 import com.example.data.model.LightMode
@@ -11,12 +12,14 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -26,23 +29,84 @@ data class TasmotaCommandResponse(
     val latencyMs: Long
 )
 
-class TasmotaApiClient(
-    private val httpClient: OkHttpClient = defaultClient()
-) {
-    companion object {
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .writeTimeout(3, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+data class BulbTimeStatus(
+    val localTime: String?,
+    val timezone: String?,
+    val sunrise: String?,
+    val sunset: String?,
+    val isClockSynced: Boolean
+)
 
-        fun scannerClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(650, TimeUnit.MILLISECONDS)
-            .readTimeout(850, TimeUnit.MILLISECONDS)
-            .writeTimeout(650, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(false)
-            .build()
+class TasmotaApiClient private constructor(
+    private val fixedClient: OkHttpClient?,
+    private val useDynamicWifiBinding: Boolean
+) {
+    constructor() : this(fixedClient = null, useDynamicWifiBinding = true)
+
+    constructor(httpClient: OkHttpClient) : this(fixedClient = httpClient, useDynamicWifiBinding = false)
+
+    private val clientLock = Any()
+
+    @Volatile
+    private var activeClient: OkHttpClient = fixedClient ?: buildClientForNetwork(
+        ActiveWifiNetworkHolder.current().network
+    )
+
+    @Volatile
+    private var activeClientGeneration: Long = ActiveWifiNetworkHolder.current().generation
+
+    companion object {
+        private val IPV4_LITERAL_REGEX = Regex(
+            "^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$"
+        )
+
+        fun defaultClient(): OkHttpClient = buildClientForNetwork(null)
+
+        fun buildClientForNetwork(wifiNetwork: Network?): OkHttpClient {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .writeTimeout(3, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+
+            if (wifiNetwork != null) {
+                try {
+                    builder.socketFactory(wifiNetwork.socketFactory)
+                    builder.dns(object : Dns {
+                        override fun lookup(hostname: String): List<InetAddress> {
+                            // IPv4 literals resolve directly without DNS round-trip on offline routers
+                            if (IPV4_LITERAL_REGEX.matches(hostname)) {
+                                return listOf(InetAddress.getByName(hostname))
+                            }
+                            return try {
+                                wifiNetwork.getAllByName(hostname).toList()
+                            } catch (_: Exception) {
+                                Dns.SYSTEM.lookup(hostname)
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
+                    // Fallback gracefully if platform test/JVM doesn't support Network.socketFactory
+                }
+            }
+            return builder.build()
+        }
+
+        fun scannerClient(): OkHttpClient {
+            val wifiNetwork = ActiveWifiNetworkHolder.current().network
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(650, TimeUnit.MILLISECONDS)
+                .readTimeout(850, TimeUnit.MILLISECONDS)
+                .writeTimeout(650, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+            if (wifiNetwork != null) {
+                try {
+                    builder.socketFactory(wifiNetwork.socketFactory)
+                } catch (_: Throwable) {
+                }
+            }
+            return builder.build()
+        }
 
         /**
          * Builds a Tasmota 16.0.0 compliant GET request using OkHttp's HttpUrl.Builder
@@ -70,6 +134,9 @@ class TasmotaApiClient(
                 .header("Accept", "application/json")
                 .build()
         }
+
+        fun buildSunLocationCommand(latitude: String, longitude: String): String =
+            "Backlog Latitude ${latitude.trim()}; Longitude ${longitude.trim()}"
 
         fun sanitizeHost(raw: String): String =
             raw.trim()
@@ -170,8 +237,14 @@ class TasmotaApiClient(
                                 enable = nested.optInt("Enable", 0) == 1,
                                 mode = nested.optInt("Mode", 0),
                                 time = nested.optString("Time", "00:00").ifBlank { "00:00" },
+                                window = nested.optInt("Window", 0).coerceIn(0, 15),
                                 days = nested.optString("Days", "0000000").padEnd(7, '0').take(7),
-                                action = nested.optInt("Action", 0).coerceIn(0, 1)
+                                repeat = nested.optInt("Repeat", 1).let { if (it == 0) 0 else 1 },
+                                output = nested.optInt("Output", 1).coerceIn(1, 16),
+                                action = nested.optInt("Action", 0).coerceIn(
+                                    HardwareTimer.ACTION_OFF,
+                                    HardwareTimer.ACTION_BLINK_OR_RULE
+                                )
                             )
                         }
                     }
@@ -186,16 +259,79 @@ class TasmotaApiClient(
                     enable = false,
                     mode = 0,
                     time = "00:00",
+                    window = 0,
                     days = "0000000",
-                    action = 1
+                    repeat = 1,
+                    output = 1,
+                    action = HardwareTimer.ACTION_ON
                 )
             }
             return TimersPayload(globalEnabled = globalEnabled, timers = fullList)
         }
+
+        fun parseTimeStatus(root: JSONObject): BulbTimeStatus {
+            val tim = root.optJSONObject("StatusTIM") ?: root
+            val local = tim.optString("Local", "").takeIf { it.isNotBlank() }
+            val tz = tim.optString("Timezone", "").takeIf { it.isNotBlank() }
+            val sunrise = tim.optString("Sunrise", "").takeIf { it.isNotBlank() }
+            val sunset = tim.optString("Sunset", "").takeIf { it.isNotBlank() }
+            val year = local?.take(4)?.toIntOrNull() ?: 0
+            return BulbTimeStatus(
+                localTime = local,
+                timezone = tz,
+                sunrise = sunrise,
+                sunset = sunset,
+                isClockSynced = year >= 2024
+            )
+        }
     }
 
-    fun evictStaleConnections() {
-        httpClient.connectionPool.evictAll()
+    private fun resolveClient(): OkHttpClient {
+        if (!useDynamicWifiBinding) {
+            return activeClient
+        }
+        val snapshot = ActiveWifiNetworkHolder.current()
+        if (snapshot.generation == activeClientGeneration) {
+            return activeClient
+        }
+        return synchronized(clientLock) {
+            val latest = ActiveWifiNetworkHolder.current()
+            if (latest.generation != activeClientGeneration) {
+                val previous = activeClient
+                previous.dispatcher.cancelAll()
+                previous.connectionPool.evictAll()
+                activeClient = buildClientForNetwork(latest.network)
+                activeClientGeneration = latest.generation
+            }
+            activeClient
+        }
+    }
+
+    fun evictStaleConnections(cancelInFlight: Boolean = false) {
+        val current = activeClient
+        if (cancelInFlight) {
+            current.dispatcher.cancelAll()
+        }
+        current.connectionPool.evictAll()
+    }
+
+    /**
+     * Safely replaces the active OkHttpClient when the underlying Wi-Fi Network changes,
+     * cancelling obsolete in-flight calls and evicting all pooled sockets.
+     */
+    fun resetForNetworkTransition() {
+        if (!useDynamicWifiBinding) {
+            evictStaleConnections(cancelInFlight = true)
+            return
+        }
+        synchronized(clientLock) {
+            val previous = activeClient
+            previous.dispatcher.cancelAll()
+            previous.connectionPool.evictAll()
+            val latest = ActiveWifiNetworkHolder.current()
+            activeClient = buildClientForNetwork(latest.network)
+            activeClientGeneration = latest.generation
+        }
     }
 
     suspend fun executeCommand(ip: String, rawCommand: String): Result<TasmotaCommandResponse> =
@@ -211,9 +347,10 @@ class TasmotaApiClient(
                 return@withContext Result.failure(IllegalArgumentException("Invalid bulb address: $cleanHost"))
             }
 
+            val client = resolveClient()
             val startNs = System.nanoTime()
             try {
-                val bodyString = awaitCall(httpClient.newCall(request))
+                val bodyString = awaitCall(client.newCall(request))
                 val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
                 if (bodyString.isBlank()) {
                     evictStaleConnections()
@@ -387,9 +524,19 @@ class TasmotaApiClient(
         return executeCommand(ip, "Color $cleanHex").map { it.latencyMs }
     }
 
+    /**
+     * Updates ONLY Latitude and Longitude on Tasmota.
+     * NEVER sends `Timers 1` here — global timer activation is strictly separated so changing
+     * location cannot accidentally arm unrelated timers (including Action 3 Blink/Rule timers).
+     */
     suspend fun configureSunLocation(ip: String, latitude: String, longitude: String): Result<Long> =
-        executeCommand(ip, "Backlog Latitude ${latitude.trim()}; Longitude ${longitude.trim()}; Timers 1")
+        executeCommand(ip, buildSunLocationCommand(latitude, longitude))
             .map { it.latencyMs }
+
+    suspend fun fetchTimeStatus(ip: String): Result<BulbTimeStatus> =
+        executeCommand(ip, "Status 7").map { res ->
+            parseTimeStatus(res.json)
+        }
 
     suspend fun setSunsetSunriseTimers(ip: String, enable: Boolean): Result<Long> {
         val enableInt = if (enable) 1 else 0
@@ -436,8 +583,14 @@ class TasmotaApiClient(
                     enable = obj.optInt("Enable", if (timer.enable) 1 else 0) == 1,
                     mode = obj.optInt("Mode", timer.mode),
                     time = obj.optString("Time", timer.time).ifBlank { timer.time },
+                    window = obj.optInt("Window", timer.window).coerceIn(0, 15),
                     days = obj.optString("Days", timer.days).padEnd(7, '0').take(7),
-                    action = obj.optInt("Action", timer.action).coerceIn(0, 1)
+                    repeat = obj.optInt("Repeat", timer.repeat).let { if (it == 0) 0 else 1 },
+                    output = obj.optInt("Output", timer.output).coerceIn(1, 16),
+                    action = obj.optInt("Action", timer.action).coerceIn(
+                        HardwareTimer.ACTION_OFF,
+                        HardwareTimer.ACTION_BLINK_OR_RULE
+                    )
                 )
             } else {
                 timer.copy(id = safeId)

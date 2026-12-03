@@ -55,17 +55,41 @@ data class HardwareTimer(
     val enable: Boolean = false,
     val mode: Int = 0,
     val time: String = "07:00",
+    val window: Int = 0,
     val days: String = "1111111",
-    val action: Int = 1 // 0 = Off, 1 = On
+    val repeat: Int = 1,
+    val output: Int = 1,
+    val action: Int = 1 // 0 = Off, 1 = On, 2 = Toggle, 3 = Blink/Rule
 ) {
     val isConfigured: Boolean
-        get() = enable || time != "00:00" || days != "0000000"
+        get() = enable || mode != 0 || time != "00:00" || days != "0000000"
+
+    val isBlinkOrRuleAction: Boolean
+        get() = action == ACTION_BLINK_OR_RULE
+
+    val isAppManagedSunsetSlot: Boolean
+        get() = id == 15 && mode == 2 && time == "00:00" && window == 0 &&
+            days == "1111111" && repeat == 1 && output == 1 && action == ACTION_ON
+
+    val isAppManagedSunriseSlot: Boolean
+        get() = id == 16 && mode == 1 && time == "00:00" && window == 0 &&
+            days == "1111111" && repeat == 1 && output == 1 && action == ACTION_OFF
 
     fun toTasmotaJson(): String {
         val enableInt = if (enable) 1 else 0
         val sanitizedDays = days.padEnd(7, '0').take(7).map { if (it == '1') '1' else '0' }.joinToString("")
-        val sanitizedAction = if (action == 1) 1 else 0
-        return """{"Enable":$enableInt,"Mode":$mode,"Time":"$time","Days":"$sanitizedDays","Action":$sanitizedAction}"""
+        val sanitizedAction = action.coerceIn(ACTION_OFF, ACTION_BLINK_OR_RULE)
+        val sanitizedWindow = window.coerceIn(0, 15)
+        val sanitizedRepeat = if (repeat == 0) 0 else 1
+        val sanitizedOutput = output.coerceIn(1, 16)
+        return """{"Enable":$enableInt,"Mode":$mode,"Time":"$time","Window":$sanitizedWindow,"Days":"$sanitizedDays","Repeat":$sanitizedRepeat,"Output":$sanitizedOutput,"Action":$sanitizedAction}"""
+    }
+
+    companion object {
+        const val ACTION_OFF = 0
+        const val ACTION_ON = 1
+        const val ACTION_TOGGLE = 2
+        const val ACTION_BLINK_OR_RULE = 3
     }
 }
 

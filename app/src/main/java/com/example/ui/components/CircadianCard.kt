@@ -23,6 +23,8 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WbTwilight
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -37,6 +39,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.data.network.SolarTimerConflictWarning
 import com.example.work.CircadianSchedule
 
 @Composable
@@ -60,11 +64,14 @@ fun CircadianCard(
     circadianEnabled: Boolean,
     sunTimersEnabled: Boolean,
     isUpdatingSunTimers: Boolean,
+    pendingSolarTimerWarning: SolarTimerConflictWarning?,
     locationName: String,
     isResolvingLocation: Boolean,
     locationStatusMessage: String?,
     onToggleCircadian: (Boolean) -> Unit,
     onToggleSunTimers: (Boolean) -> Unit,
+    onConfirmSolarTimers: () -> Unit,
+    onDismissSolarTimerWarning: () -> Unit,
     onRequestCurrentLocation: () -> Unit,
     onSearchCity: (String, () -> Unit) -> Unit,
     onClearLocationStatus: () -> Unit,
@@ -337,6 +344,67 @@ fun CircadianCard(
             }
         )
     }
+
+    if (pendingSolarTimerWarning != null) {
+        SolarTimerWarningDialog(
+            warning = pendingSolarTimerWarning,
+            onConfirm = onConfirmSolarTimers,
+            onDismiss = onDismissSolarTimerWarning
+        )
+    }
+}
+
+@Composable
+private fun SolarTimerWarningDialog(
+    warning: SolarTimerConflictWarning,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val details = buildString {
+        if (warning.willEnableGlobalTimers && warning.unrelatedEnabledTimerIds.isNotEmpty()) {
+            val ids = warning.unrelatedEnabledTimerIds.joinToString(", ") { "#$it" }
+            append("Enabling Sunset/Sunrise turns on Tasmota's global timer engine, which will also activate existing enabled timer(s): $ids.")
+        }
+        if (warning.blinkActionTimerIds.isNotEmpty()) {
+            if (isNotEmpty()) append("\n\n")
+            val blinkIds = warning.blinkActionTimerIds.joinToString(", ") { "#$it" }
+            append("Warning: Timer(s) $blinkIds use Action 3 (Blink/Rule), which can cause rapid bulb flickering if activated. Review them in the Timers tab first.")
+        }
+        if (warning.overwrittenSlotIds.isNotEmpty()) {
+            if (isNotEmpty()) append("\n\n")
+            val slots = warning.overwrittenSlotIds.joinToString(" and ") { "Timer #$it" }
+            append("$slots already contains a custom schedule that will be replaced by Sunset ON / Sunrise OFF.")
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+        },
+        title = { Text("Existing Hardware Timers Found") },
+        text = { Text(details) },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                modifier = Modifier.testTag("solar_warning_confirm_button")
+            ) {
+                Text("Enable Anyway")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("solar_warning_cancel_button")
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

@@ -228,13 +228,32 @@ class TasmotaProtocolTest {
             enable = true,
             mode = 0,
             time = "07:30",
+            window = 0,
             days = "0111110",
-            action = 1
+            repeat = 1,
+            output = 1,
+            action = HardwareTimer.ACTION_ON
         )
-        val expected = """{"Enable":1,"Mode":0,"Time":"07:30","Days":"0111110","Action":1}"""
+        val expected =
+            """{"Enable":1,"Mode":0,"Time":"07:30","Window":0,"Days":"0111110","Repeat":1,"Output":1,"Action":1}"""
         assertEquals(expected, timer.toTasmotaJson())
 
+        val blinkTimer = timer.copy(action = HardwareTimer.ACTION_BLINK_OR_RULE)
+        assertTrue(blinkTimer.isBlinkOrRuleAction)
+        assertTrue(blinkTimer.toTasmotaJson().contains(""""Action":3"""))
+
         val rawCmd = "Timer3 ${timer.toTasmotaJson()}"
+        val req = TasmotaApiClient.buildCommandRequest("192.168.1.7", rawCmd)
+        assertEquals("http://192.168.1.7/", req.header("Referer"))
+        assertEquals(rawCmd, req.url.queryParameter("cmnd"))
+    }
+
+    @Test
+    fun configureSunLocationCommand_sendsOnlyLatitudeLongitudeAndNeverEnablesGlobalTimers() {
+        val rawCmd = TasmotaApiClient.buildSunLocationCommand("21.1458", "79.0882")
+        assertEquals("Backlog Latitude 21.1458; Longitude 79.0882", rawCmd)
+        assertFalse("Location update must NEVER include Timers command", rawCmd.contains("Timers", ignoreCase = true))
+
         val req = TasmotaApiClient.buildCommandRequest("192.168.1.7", rawCmd)
         assertEquals("http://192.168.1.7/", req.header("Referer"))
         assertEquals(rawCmd, req.url.queryParameter("cmnd"))

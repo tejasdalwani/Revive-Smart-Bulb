@@ -84,6 +84,7 @@ import com.example.data.model.BulbState
 import com.example.data.model.LightMode
 import com.example.data.model.LightingScene
 import com.example.data.model.TasmotaPresets
+import com.example.data.network.SolarTimerConflictWarning
 import com.example.ui.components.AmbilightCard
 import com.example.ui.components.CircadianCard
 import com.example.ui.components.ColorWheelPicker
@@ -104,6 +105,7 @@ fun ControlScreen(
     circadianEnabled: Boolean,
     sunTimersEnabled: Boolean,
     isUpdatingSunTimers: Boolean,
+    pendingSolarTimerWarning: SolarTimerConflictWarning?,
     locationName: String,
     isResolvingLocation: Boolean,
     locationStatusMessage: String?,
@@ -128,6 +130,8 @@ fun ControlScreen(
     onStopAmbilight: () -> Unit,
     onToggleCircadian: (Boolean) -> Unit,
     onToggleSunTimers: (Boolean) -> Unit,
+    onConfirmSolarTimers: () -> Unit,
+    onDismissSolarTimerWarning: () -> Unit,
     onRequestCurrentLocation: () -> Unit,
     onSearchCity: (String, () -> Unit) -> Unit,
     onClearLocationStatus: () -> Unit,
@@ -229,11 +233,14 @@ fun ControlScreen(
                     circadianEnabled = circadianEnabled,
                     sunTimersEnabled = sunTimersEnabled,
                     isUpdatingSunTimers = isUpdatingSunTimers,
+                    pendingSolarTimerWarning = pendingSolarTimerWarning,
                     locationName = locationName,
                     isResolvingLocation = isResolvingLocation,
                     locationStatusMessage = locationStatusMessage,
                     onToggleCircadian = onToggleCircadian,
                     onToggleSunTimers = onToggleSunTimers,
+                    onConfirmSolarTimers = onConfirmSolarTimers,
+                    onDismissSolarTimerWarning = onDismissSolarTimerWarning,
                     onRequestCurrentLocation = onRequestCurrentLocation,
                     onSearchCity = onSearchCity,
                     onClearLocationStatus = onClearLocationStatus

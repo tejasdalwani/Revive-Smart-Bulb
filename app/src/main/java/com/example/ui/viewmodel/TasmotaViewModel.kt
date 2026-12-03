@@ -1,12 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
-import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
@@ -30,10 +25,19 @@ import com.example.data.model.LightingScene
 import com.example.data.model.PowerCommand
 import com.example.data.model.ScanProgress
 import com.example.data.model.TasmotaPresets
+import com.example.data.network.BulbCommandCoordinator
+import com.example.data.network.ReconnectionSyncController
+import com.example.data.network.SolarDisableOutcome
+import com.example.data.network.SolarEnableOutcome
+import com.example.data.network.SolarTimerConflictWarning
+import com.example.data.network.SolarTimerManager
 import com.example.data.network.SubnetScanner
 import com.example.data.network.TasmotaApiClient
+import com.example.data.network.WifiNetworkTracker
 import com.example.data.prefs.BulbPreferences
 import com.example.work.CircadianSchedule
+import com.example.work.CircadianSyncExecutor
+import com.example.work.CircadianSyncOutcome
 import com.example.work.CircadianWorker
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -41,6 +45,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -56,6 +61,7 @@ data class TasmotaUiState(
     val circadianEnabled: Boolean = false,
     val sunTimersEnabled: Boolean = false,
     val isUpdatingSunTimers: Boolean = false,
+    val pendingSolarTimerWarning: SolarTimerConflictWarning? = null,
     val locationName: String = BulbPreferences.DEFAULT_LOCATION_NAME,
     val latitude: String = BulbPreferences.DEFAULT_LATITUDE,
     val longitude: String = BulbPreferences.DEFAULT_LONGITUDE,
@@ -70,10 +76,16 @@ data class TasmotaUiState(
 
 class TasmotaViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = BulbPreferences(application)
+    private val wifiNetworkTracker = WifiNetworkTracker(application)
     private val apiClient = TasmotaApiClient()
     private val subnetScanner = SubnetScanner()
-    private val connectivityManager =
-        application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private val syncController = ReconnectionSyncController()
+    private val commandCoordinator = BulbCommandCoordinator.shared
+    private val solarTimerManager = SolarTimerManager(
+        apiClient = apiClient,
+        didAppEnableGlobalTimers = preferences::didAppEnableGlobalTimers,
+        setAppEnabledGlobalTimers = preferences::setAppEnabledGlobalTimers
+    )
 
     private val _uiState = MutableStateFlow(
         TasmotaUiState(
@@ -98,53 +110,55 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
     private var scanJob: Job? = null
     private var bannerAutoDismissJob: Job? = null
 
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            apiClient.evictStaleConnections()
-            // Read-only silent sync when Wi-Fi reconnects — NEVER sends color/power/scheme commands
-            if (!DancePartyStateHolder.state.value.isActive) {
-                syncBulbState(silent = true)
-            }
-        }
-
-        override fun onLost(network: Network) {
-            apiClient.evictStaleConnections()
-        }
-    }
-    private var isNetworkCallbackRegistered = false
-
     init {
-        registerWifiReconnectCallback()
+        wifiNetworkTracker.start()
+        observeWifiTransitions()
         if (preferences.isCircadianEnabled()) {
-            CircadianWorker.schedule(application)
+            CircadianWorker.schedule(application, delayInitialRun = false)
         }
-        syncBulbState(silent = true)
+        syncBulbState(silent = true, withBackoff = true)
         observeMusicSyncState()
         observeAmbilightState()
         watchMusicSyncForDancePartyYield()
     }
 
-    private fun registerWifiReconnectCallback() {
-        val cm = connectivityManager ?: return
-        try {
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-            cm.registerNetworkCallback(request, networkCallback)
-            isNetworkCallbackRegistered = true
-        } catch (_: Exception) {
-            isNetworkCallbackRegistered = false
+    private fun observeWifiTransitions() {
+        viewModelScope.launch {
+            wifiNetworkTracker.state
+                .drop(1) // Initial startup sync is already triggered in init
+                .collect { linkState ->
+                    if (!linkState.isConnected) {
+                        // Wi-Fi dropped: cancel obsolete reconnect attempts and drop dead sockets
+                        syncController.cancelActiveSync()
+                        apiClient.resetForNetworkTransition()
+                        return@collect
+                    }
+
+                    // Active Wi-Fi network appeared or LinkProperties gained an IPv4 route
+                    apiClient.resetForNetworkTransition()
+                    if (!DancePartyStateHolder.state.value.isActive) {
+                        // Wait briefly if DHCP/LinkProperties IPv4 isn't ready yet; if IPv4 is ready, reconnect immediately
+                        val settleDelayMs = if (linkState.isReadyForLocalLan) 0L else 350L
+                        syncBulbState(
+                            silent = true,
+                            withBackoff = true,
+                            initialDelayMs = settleDelayMs
+                        )
+                    }
+                }
         }
     }
 
     /**
-     * Called on Activity ON_RESUME: clears stale sockets and silently syncs Status 11
-     * without ever sending modifying commands back to the bulb.
+     * Called on Activity ON_RESUME: refreshes the active Wi-Fi Network snapshot,
+     * rebuilds network-bound sockets, and runs a coordinated silent Status 11 sync
+     * with bounded exponential backoff — NEVER sends modifying commands back to the bulb.
      */
     fun onAppResumed() {
-        apiClient.evictStaleConnections()
+        wifiNetworkTracker.refreshSnapshot(forceSocketReset = true)
+        apiClient.resetForNetworkTransition()
         if (!DancePartyStateHolder.state.value.isActive) {
-            syncBulbState(silent = true)
+            syncBulbState(silent = true, withBackoff = true)
         }
     }
 
@@ -244,36 +258,55 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun syncBulbState(silent: Boolean = false) {
+    fun syncBulbState(
+        silent: Boolean = false,
+        withBackoff: Boolean = !silent,
+        initialDelayMs: Long = 0L
+    ) {
         if (silent && DancePartyStateHolder.state.value.isActive) return
         val ip = _uiState.value.bulbIp
-        viewModelScope.launch {
-            if (!silent) {
-                apiClient.evictStaleConnections()
-            }
-            _uiState.update { it.copy(connectionStatus = ConnectionStatus.Syncing) }
-            apiClient.syncStatus(ip).fold(
-                onSuccess = { (patch, latencyMs) ->
-                    applyPatch(patch, latencyMs)
-                    clearErrorBanner()
-                },
-                onFailure = { error ->
-                    val message = error.message ?: "Unable to connect to $ip"
-                    if (silent) {
-                        _uiState.update { it.copy(connectionStatus = ConnectionStatus.Error(message)) }
-                    } else {
-                        handleNetworkError(message)
-                    }
-                }
-            )
+        if (!silent) {
+            wifiNetworkTracker.refreshSnapshot(forceSocketReset = true)
+            apiClient.resetForNetworkTransition()
         }
+        syncController.launchSync(
+            scope = viewModelScope,
+            withExponentialBackoff = withBackoff,
+            initialDelayMs = initialDelayMs,
+            onStart = {
+                _uiState.update { it.copy(connectionStatus = ConnectionStatus.Syncing) }
+            },
+            executeAttempt = { attempt ->
+                if (attempt > 0) {
+                    wifiNetworkTracker.refreshSnapshot(forceSocketReset = true)
+                    apiClient.resetForNetworkTransition()
+                }
+                apiClient.syncStatus(ip)
+            },
+            onSuccess = { (patch, latencyMs) ->
+                applyPatch(patch, latencyMs)
+                clearErrorBanner()
+            },
+            onFailure = { error ->
+                val message = error.message ?: "Unable to connect to $ip"
+                if (silent) {
+                    _uiState.update { it.copy(connectionStatus = ConnectionStatus.Error(message)) }
+                } else {
+                    handleNetworkError(message)
+                }
+            }
+        )
     }
 
     fun togglePower() {
+        syncController.markUserStateMutation()
         stopDanceParty(restoreFade = false)
         stopLiveSyncServices()
         val ip = _uiState.value.bulbIp
         val targetOn = !_uiState.value.bulbState.isPoweredOn
+        if (!targetOn) {
+            CircadianWorker.activeStaticSceneOverride = false
+        }
         val command = if (targetOn) PowerCommand.ON else PowerCommand.OFF
         _uiState.update {
             it.copy(
@@ -286,7 +319,9 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         viewModelScope.launch {
-            apiClient.setPower(ip, command).fold(
+            commandCoordinator.runUserCommand {
+                apiClient.setPower(ip, command)
+            }.fold(
                 onSuccess = { (patch, latencyMs) ->
                     applyPatch(patch, latencyMs)
                     clearErrorBanner()
@@ -325,6 +360,7 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
      * Sends Dimmer command ONLY on explicit tap or slider release (onValueChangeFinished).
      */
     fun onBrightnessChangeFinished() {
+        syncController.markUserStateMutation()
         stopDanceParty(restoreFade = false)
         stopLiveSyncServices()
         val finalDimmer = _uiState.value.bulbState.dimmer
@@ -337,7 +373,9 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch {
             val ip = _uiState.value.bulbIp
-            apiClient.setDimmer(ip, finalDimmer, resetScheme = resetScheme, ensureSmoothFade = true).fold(
+            commandCoordinator.runUserCommand {
+                apiClient.setDimmer(ip, finalDimmer, resetScheme = resetScheme, ensureSmoothFade = true)
+            }.fold(
                 onSuccess = { (patch, latencyMs) ->
                     applyPatch(patch, latencyMs)
                     clearErrorBanner()
@@ -356,6 +394,8 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
         val cleanHex = hex6.trim().removePrefix("#").uppercase().take(6)
         val shouldReset = needsSchemeReset()
         if (immediate) {
+            syncController.markUserStateMutation()
+            CircadianWorker.activeStaticSceneOverride = false
             stopDanceParty(restoreFade = false)
             stopLiveSyncServices()
         }
@@ -382,6 +422,8 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
      * Sends RGB Color command ONLY when user finishes tapping/dragging the color wheel.
      */
     fun onColorDragFinished() {
+        syncController.markUserStateMutation()
+        CircadianWorker.activeStaticSceneOverride = false
         stopDanceParty(restoreFade = false)
         stopLiveSyncServices()
         val finalHex = _uiState.value.bulbState.rgbHex
@@ -399,7 +441,9 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun dispatchColor(hex6: String, resetScheme: Boolean) {
         val ip = _uiState.value.bulbIp
-        apiClient.setColorHex(ip, hex6, resetScheme = resetScheme, ensureSmoothFade = true).fold(
+        commandCoordinator.runUserCommand {
+            apiClient.setColorHex(ip, hex6, resetScheme = resetScheme, ensureSmoothFade = true)
+        }.fold(
             onSuccess = { (patch, latencyMs) ->
                 applyPatch(patch, latencyMs)
                 clearErrorBanner()
@@ -417,6 +461,8 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
         val clamped = ct.coerceIn(TasmotaPresets.CT_MIN_COOL, TasmotaPresets.CT_MAX_WARM)
         val shouldReset = needsSchemeReset()
         if (immediate) {
+            syncController.markUserStateMutation()
+            CircadianWorker.activeStaticSceneOverride = false
             stopDanceParty(restoreFade = false)
             stopLiveSyncServices()
         }
@@ -443,6 +489,8 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
      * Sends White CT command ONLY on explicit tap or slider release (onValueChangeFinished).
      */
     fun onCtChangeFinished() {
+        syncController.markUserStateMutation()
+        CircadianWorker.activeStaticSceneOverride = false
         stopDanceParty(restoreFade = false)
         stopLiveSyncServices()
         val finalCt = _uiState.value.bulbState.ct
@@ -460,7 +508,9 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun dispatchCt(ct: Int, resetScheme: Boolean) {
         val ip = _uiState.value.bulbIp
-        apiClient.setColorTemperature(ip, ct, resetScheme = resetScheme, ensureSmoothFade = true).fold(
+        commandCoordinator.runUserCommand {
+            apiClient.setColorTemperature(ip, ct, resetScheme = resetScheme, ensureSmoothFade = true)
+        }.fold(
             onSuccess = { (patch, latencyMs) ->
                 applyPatch(patch, latencyMs)
                 clearErrorBanner()
@@ -516,13 +566,17 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        syncController.markUserStateMutation()
+        CircadianWorker.activeStaticSceneOverride = true
         stopDanceParty(restoreFade = false)
         stopLiveSyncServices()
         val ip = _uiState.value.bulbIp
         sceneJob?.cancel()
         sceneJob = viewModelScope.launch {
             _uiState.update { it.copy(connectionStatus = ConnectionStatus.Syncing) }
-            apiClient.executeCommand(ip, scene.backlogCommand).fold(
+            commandCoordinator.runUserCommand {
+                apiClient.executeCommand(ip, scene.backlogCommand)
+            }.fold(
                 onSuccess = { res ->
                     _uiState.update {
                         it.copy(
@@ -538,14 +592,7 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
                     showInfoBanner("Applied scene: ${scene.name}")
                     delay(SCENE_SYNC_DELAY_MS)
                     if (!DancePartyStateHolder.state.value.isActive) {
-                        apiClient.syncStatus(ip).fold(
-                            onSuccess = { (patch, latencyMs) ->
-                                applyPatch(patch, latencyMs)
-                            },
-                            onFailure = { error ->
-                                handleNetworkError(error.message ?: "Scene sent, but status sync timed out")
-                            }
-                        )
+                        syncBulbState(silent = true, withBackoff = false)
                     }
                 },
                 onFailure = { error ->
@@ -730,22 +777,30 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
         preferences.setCircadianEnabled(enabled)
         _uiState.update { it.copy(circadianEnabled = enabled) }
         if (enabled) {
-            CircadianWorker.schedule(getApplication())
+            CircadianWorker.activeStaticSceneOverride = false
+            // Schedule with 30-min initial delay so WorkManager never duplicates our immediate sync below
+            CircadianWorker.schedule(getApplication(), delayInitialRun = true)
             val phaseLabel = CircadianSchedule.phaseLabelForHour(CircadianSchedule.currentHourOfDay())
             showInfoBanner("Circadian Sun-Sync active ($phaseLabel)")
-            // Explicit user toggle ON: immediately sync CT if bulb is ON and no dynamic mode is running
-            val bulb = _uiState.value.bulbState
-            val isDynamicActive = DancePartyStateHolder.state.value.isActive ||
-                AmbilightStateHolder.state.value.isActive ||
-                MusicSyncStateHolder.state.value.isActive
-            if (bulb.isPoweredOn && bulb.scheme == 0 && !isDynamicActive) {
-                val targetCt = CircadianSchedule.targetCtForHour(CircadianSchedule.currentHourOfDay())
-                viewModelScope.launch {
-                    val ip = _uiState.value.bulbIp
-                    apiClient.executeCommand(ip, "Backlog Fade 1; Speed 5; CT $targetCt").onSuccess {
-                        delay(SCENE_SYNC_DELAY_MS)
-                        syncBulbState(silent = true)
-                    }
+
+            val ip = _uiState.value.bulbIp
+            viewModelScope.launch {
+                val outcome = CircadianSyncExecutor.execute(
+                    coordinator = commandCoordinator,
+                    isCircadianEnabled = { preferences.isCircadianEnabled() },
+                    isDynamicModeActive = {
+                        DancePartyStateHolder.state.value.isActive ||
+                            AmbilightStateHolder.state.value.isActive ||
+                            MusicSyncStateHolder.state.value.isActive
+                    },
+                    hasActiveManualSceneOverride = { CircadianWorker.activeStaticSceneOverride },
+                    hourOfDay = CircadianSchedule.currentHourOfDay(),
+                    fetchStatus = { apiClient.syncStatus(ip).map { it.first } },
+                    sendCtCommand = { cmd -> apiClient.executeCommand(ip, cmd).map { Unit } }
+                )
+                if (outcome is CircadianSyncOutcome.Applied) {
+                    delay(SCENE_SYNC_DELAY_MS)
+                    syncBulbState(silent = true, withBackoff = false)
                 }
             }
         } else {
@@ -754,41 +809,101 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun toggleSunTimers(enabled: Boolean) {
+    fun toggleSunTimers(enabled: Boolean, confirmedByUser: Boolean = false) {
+        syncController.markUserStateMutation()
         val ip = _uiState.value.bulbIp
         val lat = _uiState.value.latitude
         val lon = _uiState.value.longitude
         viewModelScope.launch {
-            _uiState.update { it.copy(isUpdatingSunTimers = true) }
+            _uiState.update {
+                it.copy(
+                    isUpdatingSunTimers = true,
+                    pendingSolarTimerWarning = if (confirmedByUser || !enabled) null else it.pendingSolarTimerWarning
+                )
+            }
+
             if (enabled) {
-                val locResult = apiClient.configureSunLocation(ip, lat, lon)
-                if (locResult.isFailure) {
-                    _uiState.update { it.copy(isUpdatingSunTimers = false) }
-                    handleNetworkError(locResult.exceptionOrNull()?.message ?: "Failed to set bulb coordinates")
-                    return@launch
+                val outcome = commandCoordinator.runUserCommand {
+                    solarTimerManager.enableSolarTimers(
+                        ip = ip,
+                        latitude = lat,
+                        longitude = lon,
+                        confirmedByUser = confirmedByUser
+                    )
+                }
+                when (outcome) {
+                    is SolarEnableOutcome.ConfirmationRequired -> {
+                        _uiState.update {
+                            it.copy(
+                                isUpdatingSunTimers = false,
+                                pendingSolarTimerWarning = outcome.warning
+                            )
+                        }
+                    }
+
+                    is SolarEnableOutcome.Success -> {
+                        preferences.setSunTimersEnabled(true)
+                        _uiState.update {
+                            it.copy(
+                                sunTimersEnabled = true,
+                                isUpdatingSunTimers = false,
+                                pendingSolarTimerWarning = null,
+                                connectionStatus = ConnectionStatus.Connected(outcome.latencyMs)
+                            )
+                        }
+                        val banner = outcome.clockAdvisory
+                            ?: "Verified Sunset ON (T15) & Sunrise OFF (T16) for ${_uiState.value.locationName}"
+                        showInfoBanner(banner)
+                    }
+
+                    is SolarEnableOutcome.Failure -> {
+                        _uiState.update {
+                            it.copy(
+                                isUpdatingSunTimers = false,
+                                pendingSolarTimerWarning = null
+                            )
+                        }
+                        handleNetworkError(outcome.message)
+                    }
+                }
+            } else {
+                val outcome = commandCoordinator.runUserCommand {
+                    solarTimerManager.disableSolarTimers(ip)
+                }
+                when (outcome) {
+                    is SolarDisableOutcome.Success -> {
+                        preferences.setSunTimersEnabled(false)
+                        _uiState.update {
+                            it.copy(
+                                sunTimersEnabled = false,
+                                isUpdatingSunTimers = false,
+                                pendingSolarTimerWarning = null,
+                                connectionStatus = ConnectionStatus.Connected(outcome.latencyMs)
+                            )
+                        }
+                        val msg = if (outcome.globalTimersRestoredOff) {
+                            "Sunset/Sunrise timers disabled & global timers restored OFF"
+                        } else {
+                            "Sunset/Sunrise timers (T15 & T16) disabled (other timers preserved)"
+                        }
+                        showInfoBanner(msg)
+                    }
+
+                    is SolarDisableOutcome.Failure -> {
+                        _uiState.update { it.copy(isUpdatingSunTimers = false) }
+                        handleNetworkError(outcome.message)
+                    }
                 }
             }
-            apiClient.setSunsetSunriseTimers(ip, enable = enabled).fold(
-                onSuccess = { latencyMs ->
-                    preferences.setSunTimersEnabled(enabled)
-                    _uiState.update {
-                        it.copy(
-                            sunTimersEnabled = enabled,
-                            isUpdatingSunTimers = false,
-                            connectionStatus = ConnectionStatus.Connected(latencyMs)
-                        )
-                    }
-                    showInfoBanner(
-                        if (enabled) "Sunset ON (T15) & Sunrise OFF (T16) enabled for ${_uiState.value.locationName}"
-                        else "Sunset/Sunrise hardware timers disabled"
-                    )
-                },
-                onFailure = { error ->
-                    _uiState.update { it.copy(isUpdatingSunTimers = false) }
-                    handleNetworkError(error.message ?: "Failed to update hardware solar timers")
-                }
-            )
         }
+    }
+
+    fun confirmPendingSolarTimers() {
+        toggleSunTimers(enabled = true, confirmedByUser = true)
+    }
+
+    fun dismissPendingSolarTimerWarning() {
+        _uiState.update { it.copy(pendingSolarTimerWarning = null) }
     }
 
     fun useCurrentLocation(onResolved: () -> Unit = {}) {
@@ -902,9 +1017,13 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleGlobalTimers(enabled: Boolean) {
         val ip = _uiState.value.bulbIp
+        // User explicitly took ownership of global timers state; do not auto-revert on Sunset/Sunrise disable
+        preferences.setAppEnabledGlobalTimers(false)
         _uiState.update { it.copy(globalTimersEnabled = enabled) }
         viewModelScope.launch {
-            apiClient.setGlobalTimersEnabled(ip, enabled).fold(
+            commandCoordinator.runUserCommand {
+                apiClient.setGlobalTimersEnabled(ip, enabled)
+            }.fold(
                 onSuccess = { confirmed ->
                     _uiState.update { it.copy(globalTimersEnabled = confirmed) }
                     showInfoBanner(if (confirmed) "Hardware timers enabled" else "Hardware timers paused")
@@ -1069,16 +1188,11 @@ class TasmotaViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        syncController.cancelActiveSync()
         dancePartyJob?.cancel()
         DancePartyStateHolder.markStopped()
         scanJob?.cancel()
-        if (isNetworkCallbackRegistered) {
-            try {
-                connectivityManager?.unregisterNetworkCallback(networkCallback)
-            } catch (_: Exception) {
-            }
-            isNetworkCallbackRegistered = false
-        }
+        wifiNetworkTracker.stop()
     }
 
     companion object {

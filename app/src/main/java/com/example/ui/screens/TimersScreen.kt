@@ -291,13 +291,21 @@ private fun TimerSlotCard(
     onToggleEnable: (Boolean) -> Unit,
     onClickEdit: () -> Unit
 ) {
-    val isActionOn = timer.action == 1
+    val isActionOn = timer.action == HardwareTimer.ACTION_ON
+    val isBlinkAction = timer.isBlinkOrRuleAction
+    val actionLabel = when (timer.action) {
+        HardwareTimer.ACTION_ON -> stringResource(R.string.timer_action_on)
+        HardwareTimer.ACTION_TOGGLE -> "Toggle"
+        HardwareTimer.ACTION_BLINK_OR_RULE -> "Blink / Rule"
+        else -> stringResource(R.string.timer_action_off)
+    }
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             width = 1.dp,
-            color = if (timer.enable) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            color = if (timer.enable && isBlinkAction) MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+            else if (timer.enable) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
             else MaterialTheme.colorScheme.outlineVariant
         ),
         modifier = Modifier
@@ -333,8 +341,11 @@ private fun TimerSlotCard(
 
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = if (isActionOn) MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceContainerHighest
+                        color = when {
+                            isBlinkAction -> MaterialTheme.colorScheme.errorContainer
+                            isActionOn -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                        }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -344,16 +355,21 @@ private fun TimerSlotCard(
                             Icon(
                                 imageVector = Icons.Filled.PowerSettingsNew,
                                 contentDescription = null,
-                                tint = if (isActionOn) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = when {
+                                    isBlinkAction -> MaterialTheme.colorScheme.error
+                                    isActionOn -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                                 modifier = Modifier.size(12.dp)
                             )
                             Text(
-                                text = if (isActionOn) stringResource(R.string.timer_action_on)
-                                else stringResource(R.string.timer_action_off),
+                                text = actionLabel,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isActionOn) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = when {
+                                    isBlinkAction -> MaterialTheme.colorScheme.onErrorContainer
+                                    isActionOn -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                         }
                     }
